@@ -1035,6 +1035,26 @@ export default function App() {
                         .reduce((sum, t) => sum + (t.total || 0), 0)
                         .toFixed(2)}
                     </div>
+                    <div className="mt-2 space-y-0.5">
+                      {Object.entries(
+                        transactions
+                          .filter(t => t.sessionId === currentSession.id)
+                          .flatMap(t => t.items || [])
+                          .reduce<Record<string, number>>((acc, item) => {
+                            const name = String(item.name || 'Onbekend product');
+                            acc[name] = (acc[name] || 0) + Number(item.quantity || 0);
+                            return acc;
+                          }, {})
+                      ).map(([name, qty]) => (
+                        <div
+                          key={name}
+                          className="flex justify-between gap-4 text-[10px] text-slate-500 font-bold"
+                        >
+                          <span className="truncate">{name}</span>
+                          <span className="font-mono whitespace-nowrap">x{qty}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
 
                   <button
