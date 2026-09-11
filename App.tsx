@@ -14,13 +14,45 @@ import { apiService } from './services/api.ts';
 import type { AppMode } from './services/api.ts';
 import { btPrinterService } from './services/bluetoothPrinter.ts';
 
+type ManagedProduct = Product & {
+  active?: boolean;
+  trackStock?: boolean;
+  lowStockThreshold?: number;
+  sortOrder?: number;
+};
+
+const SUPPORTED_VAT_RATES = [0, 6, 21] as const;
+type VatRate = typeof SUPPORTED_VAT_RATES[number];
+
+const normalizeVatRate = (value: unknown): VatRate => {
+  const n = Number(value);
+  return n === 6 || n === 21 ? n : 0;
+};
+
+const productIsActive = (product: ManagedProduct) => product.active !== false;
+const productTracksStock = (product: ManagedProduct) => product.trackStock !== false;
+
+const normalizeProduct = (product: Product, index = 0): ManagedProduct => ({
+  ...product,
+  vatRate: normalizeVatRate((product as any).vatRate),
+  active: (product as any).active !== false,
+  trackStock: (product as any).trackStock !== false,
+  stock: Number.isFinite(Number((product as any).stock)) ? Number((product as any).stock) : 0,
+  lowStockThreshold: Number.isFinite(Number((product as any).lowStockThreshold))
+    ? Number((product as any).lowStockThreshold)
+    : 24,
+  sortOrder: Number.isFinite(Number((product as any).sortOrder))
+    ? Number((product as any).sortOrder)
+    : index,
+});
+
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [activeMode, setActiveMode] = useState<AppMode | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [loginError, setLoginError] = useState(false);
 
-  const [products, setProducts] = useState<Product[]>([]);
+  const [products, setProducts] = useState<ManagedProduct[]>([]);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [sessions, setSessions] = useState<SalesSession[]>([]);
@@ -43,7 +75,7 @@ export default function App() {
   const [isClosingSession, setIsClosingSession] = useState(false);
   const [isPendingCardConfirmation, setIsPendingCardConfirmation] = useState(false);
   const [endCashInput, setEndCashInput] = useState('');
-  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [editingProduct, setEditingProduct] = useState<ManagedProduct | null>(null);
   const [newStaffName, setNewStaffName] = useState('');
 
   // Refs voor stabiele multi-device synchronisatie zonder stale interval-state.
@@ -105,7 +137,7 @@ export default function App() {
         apiService.getSessions(),
       ]);
 
-      setProducts(p && p.length > 0 ? p.slice(0, 10) : INITIAL_PRODUCTS.slice(0, 10));
+      setProducts((p && p.length > 0 ? p : INITIAL_PRODUCTS).map((product, index) => normalizeProduct(product, index)));
       setTransactions(t || []);
       setSessions(s || []);
       setCompany(c || DEFAULT_COMPANY);
@@ -147,7 +179,7 @@ export default function App() {
       } else {
         const data = await apiService.pullFromCloud(cloudConfig);
         if (data) {
-          setProducts((data.products || []).slice(0, 10));
+          setProducts((data.products || []).map((product: Product, index: number) => normalizeProduct(product, index)));
           setCompany(data.company);
           setSyncStatus('SUCCESS');
         } else {
@@ -166,7 +198,7 @@ export default function App() {
     setIsInitialLoading(true);
     const data = await apiService.resetToDefaults();
     if (data) {
-      setProducts(data.products.slice(0, 10));
+      setProducts(data.products.map((product: Product, index: number) => normalizeProduct(product, index)));
       setCompany(data.company);
       setSyncStatus('SUCCESS');
       setTimeout(() => setSyncStatus('IDLE'), 2000);
@@ -284,14 +316,39 @@ export default function App() {
   };
 
   const totals = useMemo(() => {
-    let total = 0, v0 = 0, vHigh = 0;
-    cart.forEach(i => {
-      const lineTotal = i.price * i.quantity;
-      total += lineTotal;
-      if (i.vatRate === 21) vHigh += lineTotal - (lineTotal / 1.21);
-      else v0 += lineTotal;
+    const vatBreakdown: Record<VatRate, { gross: number; net: number; vat: number }> = {
+      0: { gross: 0, net: 0, vat: 0 },
+      6: { gross: 0, net: 0, vat: 0 },
+      21: { gross: 0, net: 0, vat: 0 },
+    };
+
+    let total = 0;
+
+    cart.forEach(item => {
+      const gross = Number(item.price || 0) * Number(item.quantity || 0);
+      const rate = normalizeVatRate((item as any).vatRate);
+      const vat = rate === 0 ? 0 : gross - (gross / (1 + rate / 100));
+      const net = gross - vat;
+
+      total += gross;
+      vatBreakdown[rate].gross += gross;
+      vatBreakdown[rate].net += net;
+      vatBreakdown[rate].vat += vat;
     });
-    return { total, v0, vHigh, sub: total - vHigh };
+
+    const vatTotal = vatBreakdown[0].vat + vatBreakdown[6].vat + vatBreakdown[21].vat;
+    const netTotal = total - vatTotal;
+
+    return {
+      total,
+      sub: netTotal,
+      vatTotal,
+      vatBreakdown,
+      // Legacy velden behouden voor bestaande Receipt/api-code.
+      v0: vatBreakdown[0].gross,
+      v6: vatBreakdown[6].vat,
+      vHigh: vatBreakdown[21].vat,
+    };
   }, [cart]);
 
   const initiatePayment = (method: PaymentMethod) => {
@@ -314,22 +371,56 @@ export default function App() {
   };
 
   const applyStockReduction = (items: CartItem[]) => {
+    const now = Date.now();
     setProducts(prev =>
-      prev.map(p => {
+      prev.map(product => {
+        if (!productTracksStock(product)) return product;
+
         const soldQty = items
-          .filter(i => i.id === p.id)
-          .reduce((sum, i) => sum + (i.quantity || 0), 0);
+          .filter(item => item.id === product.id)
+          .reduce((sum, item) => sum + Number(item.quantity || 0), 0);
 
-        if (soldQty <= 0) return p;
+        if (soldQty <= 0) return product;
 
-        const currentStock = Number.isFinite(p.stock as any) ? (p.stock as number) : 0;
+        const currentStock = Number.isFinite(Number(product.stock)) ? Number(product.stock) : 0;
         return {
-          ...p,
+          ...product,
           stock: Math.max(0, currentStock - soldQty),
-          updatedAt: Date.now()
+          updatedAt: now,
         };
       })
     );
+  };
+
+  const adjustProductStock = (productId: string, delta: number) => {
+    setProducts(prev => prev.map(product => {
+      if (product.id !== productId || !productTracksStock(product)) return product;
+      const current = Number.isFinite(Number(product.stock)) ? Number(product.stock) : 0;
+      return {
+        ...product,
+        stock: Math.max(0, current + delta),
+        updatedAt: Date.now(),
+      };
+    }));
+  };
+
+  const addProductToCart = (product: ManagedProduct) => {
+    if (!productIsActive(product)) return;
+
+    const existing = cart.find(item => item.id === product.id);
+    const nextQty = (existing?.quantity || 0) + 1;
+    const stock = Number(product.stock || 0);
+
+    if (productTracksStock(product) && nextQty > stock) {
+      alert(`Onvoldoende voorraad voor ${product.name}. Beschikbaar: ${stock}.`);
+      return;
+    }
+
+    if (existing) {
+      setCart(cart.map(item => item.id === product.id ? { ...item, quantity: nextQty } : item));
+    } else {
+      setCart([...cart, { ...product, vatRate: normalizeVatRate(product.vatRate), quantity: 1 } as CartItem]);
+    }
   };
     
   const mergeByIdNewest = <T extends { id: string; updatedAt?: number }>(local: T[], incoming: T[]) => {
@@ -374,7 +465,7 @@ export default function App() {
       const remoteTransactions = (delta.transactions || []) as Transaction[];
 
       if (delta.products?.length) {
-        setProducts(prev => mergeByIdNewest(prev, delta.products as Product[]).slice(0, 10));
+        setProducts(prev => mergeByIdNewest(prev, (delta.products as Product[]).map((product, index) => normalizeProduct(product, index))));
       }
       if (delta.company) {
         setCompany(delta.company as CompanyDetails);
@@ -488,6 +579,12 @@ export default function App() {
       subtotal: totals.sub,
       vat0: totals.v0,
       vatHigh: totals.vHigh,
+      ...({
+        vat6: totals.v6,
+        vat21: totals.vHigh,
+        vatTotal: totals.vatTotal,
+        vatBreakdown: totals.vatBreakdown,
+      } as any),
       total: totals.total,
       paymentMethod: method,
       salesmanName: company.sellerName,
@@ -509,7 +606,7 @@ export default function App() {
       const delta = await apiService.serverPullDelta();
 
       if (delta?.products?.length) {
-        setProducts(prev => mergeByIdNewest(prev, delta.products).slice(0, 10));
+        setProducts(prev => mergeByIdNewest(prev, (delta.products as Product[]).map((product, index) => normalizeProduct(product, index))));
       }
       if (delta?.transactions?.length) {
         setTransactions(prev => mergeByIdNewest(prev, delta.transactions as any));
@@ -560,6 +657,10 @@ export default function App() {
       cardTotal,
       vat0Total: sessionTx.reduce((s, t) => s + (t.vat0 || 0), 0),
       vatHighTotal: sessionTx.reduce((s, t) => s + (t.vatHigh || 0), 0),
+      ...({
+        vat6Total: sessionTx.reduce((sum, t) => sum + Number((t as any).vat6 || 0), 0),
+        vat21Total: sessionTx.reduce((sum, t) => sum + Number((t as any).vat21 ?? t.vatHigh ?? 0), 0),
+      } as any),
       productSales: prodCounts,
     };
 
@@ -849,27 +950,37 @@ export default function App() {
                           else setCart(cart.map(i => i.id === item.id ? { ...i, quantity: i.quantity - 1 } : i));
                         }} className="p-1.5"><Minus size={14} /></button>
                         <span className="font-bold text-xs w-5 text-center">{item.quantity}</span>
-                        <button onClick={() => setCart(cart.map(i => i.id === item.id ? { ...i, quantity: i.quantity + 1 } : i))} className="p-1.5"><Plus size={14} /></button>
+                        <button onClick={() => { const product = products.find(p => p.id === item.id); if (product) addProductToCart(product); }} className="p-1.5"><Plus size={14} /></button>
                       </div>
                     </div>
                   ))}
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-2 bg-slate-100 grid grid-cols-4 gap-2 pb-64 custom-scrollbar">
-                  {products.slice(0, 10).map(p => (
-                    <button
-                      key={p.id}
-                      onClick={() => {
-                        const ex = cart.find(i => i.id === p.id);
-                        if (ex) setCart(cart.map(i => i.id === p.id ? { ...i, quantity: i.quantity + 1 } : i));
-                        else setCart([...cart, { ...p, quantity: 1 }]);
-                      }}
-                      className={`${p.color || 'bg-white'} rounded-2xl border-b-2 border-black/10 p-2 h-24 flex flex-col items-center justify-center text-center active:scale-95 transition-all shadow-sm group relative overflow-hidden`}
-                    >
-                      <span className="text-[10px] font-black leading-tight text-slate-900 mb-1 line-clamp-2">{p.name}</span>
-                      <span className="text-[9px] font-bold text-slate-950 bg-white/40 px-1.5 py-0.5 rounded-full font-mono border border-black/5">€{p.price.toFixed(2)}</span>
-                    </button>
-                  ))}
+                  {products
+                    .filter(productIsActive)
+                    .sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0))
+                    .slice(0, 10)
+                    .map(p => {
+                      const outOfStock = productTracksStock(p) && Number(p.stock || 0) <= 0;
+                      const lowStock = productTracksStock(p) && Number(p.stock || 0) <= Number(p.lowStockThreshold ?? 24);
+                      return (
+                        <button
+                          key={p.id}
+                          onClick={() => addProductToCart(p)}
+                          disabled={outOfStock}
+                          className={`${p.color || 'bg-white'} rounded-2xl border-b-2 border-black/10 p-2 h-24 flex flex-col items-center justify-center text-center active:scale-95 transition-all shadow-sm group relative overflow-hidden disabled:opacity-40 disabled:grayscale`}
+                        >
+                          <span className="text-[10px] font-black leading-tight text-slate-900 mb-1 line-clamp-2">{p.name}</span>
+                          <span className="text-[9px] font-bold text-slate-950 bg-white/40 px-1.5 py-0.5 rounded-full font-mono border border-black/5">€{p.price.toFixed(2)}</span>
+                          {productTracksStock(p) && (
+                            <span className={`mt-1 text-[8px] font-black ${outOfStock ? 'text-rose-700' : lowStock ? 'text-amber-800' : 'text-slate-600'}`}>
+                              {outOfStock ? 'UIT STOCK' : `Stock ${p.stock ?? 0}`}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
                 </div>
 
                 <div className="absolute bottom-0 inset-x-0 p-6 bg-slate-950/95 backdrop-blur-xl rounded-t-[3rem] shadow-2xl space-y-4 border-t border-white/5 z-[100]">
@@ -880,6 +991,19 @@ export default function App() {
                     </div>
                     <div className="text-[10px] text-white/30 font-bold uppercase">BTW Incl.</div>
                   </div>
+                  {cart.length > 0 && (
+                    <div className="grid grid-cols-3 gap-2 px-2 text-[9px] font-mono text-white/55">
+                      {[0, 6, 21].map(rate => {
+                        const row = totals.vatBreakdown[rate as VatRate];
+                        if (!row || row.gross <= 0) return null;
+                        return (
+                          <div key={rate} className="bg-white/5 rounded-lg px-2 py-1 text-center">
+                            BTW {rate}%: €{row.vat.toFixed(2)}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 gap-4">
                     <button onClick={() => initiatePayment(PaymentMethod.CASH)} disabled={cart.length === 0} className="bg-emerald-600 text-white h-16 rounded-2xl font-black uppercase text-sm flex items-center justify-center gap-3 shadow-xl active:scale-95 disabled:opacity-50 transition-all border-b-4 border-emerald-800 font-bold">
                       <Banknote size={20} /> Contant
@@ -970,7 +1094,7 @@ export default function App() {
               <div className="flex justify-between items-center">
                 <h3 className="font-bold text-lg text-slate-900">Producten Aanpassen</h3>
                 <button
-                  onClick={() => setEditingProduct({ id: `PRD-${Date.now()}`, name: '', price: 0, vatRate: 21, color: 'bg-white', stock: 100 })}
+                  onClick={() => setEditingProduct({ id: `PRD-${Date.now()}`, name: '', price: 0, vatRate: 0, color: 'bg-white', stock: 0, active: true, trackStock: true, lowStockThreshold: 24, sortOrder: products.length, updatedAt: Date.now() } as ManagedProduct)}
                   className="p-2 bg-indigo-50 text-indigo-600 rounded-xl font-bold text-xs flex items-center gap-1"
                 >
                   <Plus size={16} /> Nieuw Product
@@ -978,19 +1102,35 @@ export default function App() {
               </div>
 
               <div className="grid grid-cols-1 gap-2">
-                {products.map(p => (
-                  <div key={p.id} className="flex justify-between items-center p-3 bg-slate-50 rounded-xl border border-slate-100">
-                    <div>
-                      <div className="font-bold text-xs">{p.name}</div>
-                      <div className="text-[10px] text-slate-400">€{p.price.toFixed(2)} - Stock: {p.stock ?? '∞'}</div>
-                    </div>
-                    <div className="flex gap-2">
-                      <button onClick={() => setEditingProduct(p)} className="p-2 text-slate-400 hover:text-indigo-600">
-                        <Edit2 size={16} />
-                      </button>
-                      <button onClick={() => setProducts(products.filter(x => x.id !== p.id))} className="p-2 text-slate-400 hover:text-rose-600">
-                        <Trash2 size={16} />
-                      </button>
+                {products
+                  .slice()
+                  .sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0))
+                  .map(p => (
+                  <div key={p.id} className={`p-3 rounded-xl border ${productIsActive(p) ? 'bg-slate-50 border-slate-100' : 'bg-slate-100 border-slate-200 opacity-60'}`}>
+                    <div className="flex justify-between items-center gap-3">
+                      <div className="min-w-0">
+                        <div className="font-bold text-xs truncate">{p.name || 'Naamloos product'}</div>
+                        <div className="text-[10px] text-slate-400">
+                          €{Number(p.price || 0).toFixed(2)} · BTW {normalizeVatRate(p.vatRate)}% · {productTracksStock(p) ? `Stock ${p.stock ?? 0}` : 'Geen stockopvolging'}
+                        </div>
+                      </div>
+                      <div className="flex gap-1 shrink-0">
+                        {productTracksStock(p) && (
+                          <>
+                            <button onClick={() => adjustProductStock(p.id, -1)} className="p-2 text-slate-400 hover:text-rose-600" title="Stock -1"><Minus size={15} /></button>
+                            <button onClick={() => adjustProductStock(p.id, 1)} className="p-2 text-slate-400 hover:text-emerald-600" title="Stock +1"><Plus size={15} /></button>
+                          </>
+                        )}
+                        <button onClick={() => setEditingProduct({ ...p })} className="p-2 text-slate-400 hover:text-indigo-600"><Edit2 size={16} /></button>
+                        <button
+                          onClick={() => {
+                            if (confirm(`Product "${p.name}" verwijderen?`)) setProducts(products.filter(x => x.id !== p.id));
+                          }}
+                          className="p-2 text-slate-400 hover:text-rose-600"
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -1193,7 +1333,70 @@ export default function App() {
               placeholder="Prijs (€)"
               className="w-full bg-slate-50 border p-3 rounded-xl font-bold text-sm"
             />
-            <div className="flex gap-2">
+            <div className="space-y-2">
+              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">BTW-tarief</label>
+              <select
+                value={normalizeVatRate(editingProduct.vatRate)}
+                onChange={e => setEditingProduct({ ...editingProduct, vatRate: normalizeVatRate(e.target.value) })}
+                className="w-full bg-slate-50 border p-3 rounded-xl font-bold text-sm"
+              >
+                <option value={0}>0% BTW</option>
+                <option value={6}>6% BTW – niet-alcoholisch</option>
+                <option value={21}>21% BTW – alcoholisch</option>
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="flex items-center justify-between gap-3 bg-slate-50 border p-3 rounded-xl text-xs font-bold">
+                Actief
+                <input
+                  type="checkbox"
+                  checked={productIsActive(editingProduct)}
+                  onChange={e => setEditingProduct({ ...editingProduct, active: e.target.checked })}
+                  className="w-5 h-5 accent-indigo-600"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-3 bg-slate-50 border p-3 rounded-xl text-xs font-bold">
+                Stock volgen
+                <input
+                  type="checkbox"
+                  checked={productTracksStock(editingProduct)}
+                  onChange={e => setEditingProduct({ ...editingProduct, trackStock: e.target.checked })}
+                  className="w-5 h-5 accent-indigo-600"
+                />
+              </label>
+            </div>
+
+            {productTracksStock(editingProduct) && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Voorraad</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={editingProduct.stock ?? 0}
+                    onChange={e => setEditingProduct({ ...editingProduct, stock: Math.max(0, parseInt(e.target.value || '0', 10)) })}
+                    className="w-full mt-1 bg-slate-50 border p-3 rounded-xl font-bold text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Lage stock</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={editingProduct.lowStockThreshold ?? 24}
+                    onChange={e => setEditingProduct({ ...editingProduct, lowStockThreshold: Math.max(0, parseInt(e.target.value || '0', 10)) })}
+                    className="w-full mt-1 bg-slate-50 border p-3 rounded-xl font-bold text-sm"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-2">Knopkleur</label>
+              <div className="flex gap-2 flex-wrap">
               {AVAILABLE_COLORS.map(c => (
                 <button
                   key={c}
@@ -1201,15 +1404,32 @@ export default function App() {
                   className={`w-8 h-8 rounded-full border-2 ${c} ${editingProduct.color === c ? 'border-indigo-600 scale-110' : 'border-transparent'}`}
                 />
               ))}
+              </div>
             </div>
             <div className="grid grid-cols-2 gap-2 pt-2">
               <button onClick={() => setEditingProduct(null)} className="p-3 bg-slate-100 rounded-xl font-bold text-xs">Annuleren</button>
               <button
                 onClick={() => {
+                  const cleanName = editingProduct.name.trim();
+                  if (!cleanName) {
+                    alert('Geef een productnaam in.');
+                    return;
+                  }
+
+                  const saved: ManagedProduct = {
+                    ...editingProduct,
+                    name: cleanName,
+                    price: Math.max(0, Number(editingProduct.price || 0)),
+                    vatRate: normalizeVatRate(editingProduct.vatRate),
+                    stock: Math.max(0, Number(editingProduct.stock || 0)),
+                    lowStockThreshold: Math.max(0, Number(editingProduct.lowStockThreshold ?? 24)),
+                    updatedAt: Date.now(),
+                  };
+
                   setProducts(prev => {
-                    const exists = prev.some(x => x.id === editingProduct.id);
-                    if (exists) return prev.map(x => x.id === editingProduct.id ? editingProduct : x);
-                    return [...prev, editingProduct];
+                    const exists = prev.some(x => x.id === saved.id);
+                    if (exists) return prev.map(x => x.id === saved.id ? saved : x);
+                    return [...prev, saved];
                   });
                   setEditingProduct(null);
                 }}
