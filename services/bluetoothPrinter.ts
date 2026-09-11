@@ -262,6 +262,52 @@ export class BluetoothPrinterService {
     );
   }
 
+  private getItemUnitPrice(item: any): number {
+    if (Number.isFinite(item?.unitPrice)) return Number(item.unitPrice);
+    if (Number.isFinite(item?.price)) return Number(item.price);
+    return 0;
+  }
+
+  private getItemVatRate(item: any): 0 | 6 | 21 {
+    const rate = Number(item?.vatRate || 0);
+    return rate === 6 || rate === 21 ? rate : 0;
+  }
+
+  private getVatBreakdown(t: Transaction): Array<{ vatRate: 0 | 6 | 21; gross: number; net: number; vat: number }> {
+    if (Array.isArray((t as any).vatBreakdown) && (t as any).vatBreakdown.length > 0) {
+      return [...(t as any).vatBreakdown]
+        .filter((x: any) => Number(x?.gross || 0) > 0)
+        .sort((a: any, b: any) => Number(a.vatRate) - Number(b.vatRate));
+    }
+
+    const map = new Map<number, { vatRate: 0 | 6 | 21; gross: number; net: number; vat: number }>();
+
+    for (const item of t.items || []) {
+      const qty = Number((item as any)?.quantity || 0);
+      const unitPrice = this.getItemUnitPrice(item);
+      const vatRate = this.getItemVatRate(item);
+      const gross = Number.isFinite((item as any)?.grossTotal)
+        ? Number((item as any).grossTotal)
+        : unitPrice * qty;
+      const vat = Number.isFinite((item as any)?.vatAmount)
+        ? Number((item as any).vatAmount)
+        : vatRate === 0 ? 0 : gross * vatRate / (100 + vatRate);
+      const net = Number.isFinite((item as any)?.netTotal)
+        ? Number((item as any).netTotal)
+        : gross - vat;
+
+      const row = map.get(vatRate) || { vatRate, gross: 0, net: 0, vat: 0 };
+      row.gross += gross;
+      row.net += net;
+      row.vat += vat;
+      map.set(vatRate, row);
+    }
+
+    return Array.from(map.values())
+      .filter(x => x.gross > 0)
+      .sort((a, b) => a.vatRate - b.vatRate);
+  }
+
   /**
    * Print normal sales receipt.
    *
@@ -375,21 +421,42 @@ export class BluetoothPrinterService {
     // Right column ~10 chars
 
     for (const item of t.items) {
-      const left =
-        `${item.quantity}x ${String(item.name || "").substring(0, 16)}`
-          .padEnd(20);
+      const qty = Number((item as any).quantity || 0);
+      const unitPrice = this.getItemUnitPrice(item);
+      const lineTotal = Number.isFinite((item as any).grossTotal)
+        ? Number((item as any).grossTotal)
+        : unitPrice * qty;
+      const vatRate = this.getItemVatRate(item);
 
-      const right =
-        (item.price * item.quantity)
-          .toFixed(2)
-          .padStart(10);
+      // Productnaam + lijntotaal
+      const name = String((item as any).name || "").substring(0, 20).padEnd(20);
+      const totalText = lineTotal.toFixed(2).padStart(12);
+      lines.push(this.lineBytes(name + totalText, "LEFT"));
 
-      lines.push(
-        this.lineBytes(
-          left + right,
-          "LEFT"
-        )
-      );
+      // Aantal x stukprijs + BTW-tarief
+      const detailLeft = `${qty} x EUR ${unitPrice.toFixed(2)}`.substring(0, 20).padEnd(20);
+      const detailRight = `BTW ${vatRate}%`.padStart(12);
+      lines.push(this.lineBytes(detailLeft + detailRight, "LEFT"));
+    }
+
+    // =========================================================
+    // BTW-OVERZICHT
+    // =========================================================
+
+    const vatBreakdown = this.getVatBreakdown(t);
+
+    if (vatBreakdown.length > 0) {
+      lines.push(this.lineBytes("--------------------------------", "CENTER"));
+      lines.push(this.lineBytes("BTW-OVERZICHT", "LEFT", true));
+      lines.push(this.lineBytes("Tarief    Basis     BTW    Bruto", "LEFT"));
+
+      for (const row of vatBreakdown) {
+        const rate = `${row.vatRate}%`.padEnd(7);
+        const net = row.net.toFixed(2).padStart(8);
+        const vat = row.vat.toFixed(2).padStart(8);
+        const gross = row.gross.toFixed(2).padStart(8);
+        lines.push(this.lineBytes(`${rate}${net}${vat}${gross}`, "LEFT"));
+      }
     }
 
     // =========================================================
@@ -566,6 +633,17 @@ export class BluetoothPrinterService {
           "LEFT"
         )
       );
+
+      lines.push(this.lineBytes("--------------------------------", "CENTER"));
+      lines.push(this.lineBytes("BTW-OVERZICHT", "LEFT", true));
+
+      const vat0 = Number(s.summary.vat0Total || 0);
+      const vat6 = Number((s.summary as any).vat6Total || 0);
+      const vat21 = Number((s.summary as any).vat21Total ?? s.summary.vatHighTotal ?? 0);
+
+      lines.push(this.lineBytes(`BTW 0%:    EUR ${vat0.toFixed(2)}`, "LEFT"));
+      if (vat6 !== 0) lines.push(this.lineBytes(`BTW 6%:    EUR ${vat6.toFixed(2)}`, "LEFT"));
+      if (vat21 !== 0) lines.push(this.lineBytes(`BTW 21%:   EUR ${vat21.toFixed(2)}`, "LEFT"));
 
       lines.push(
         this.lineBytes(
