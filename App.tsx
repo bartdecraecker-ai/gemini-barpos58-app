@@ -621,8 +621,6 @@ export default function App() {
       console.warn("Server sale sync/pull failed", e);
     }
 
-    // Ticket wordt niet automatisch afgedrukt.
-    // Na de succesmelding krijgt de gebruiker de keuze: afdrukken of geen ticket.
     setTimeout(() => {
       setShowSuccess(false);
       setPreviewTransaction(tx);
@@ -1481,8 +1479,6 @@ export default function App() {
                 onClick={async () => {
                   const tx = previewTransaction;
                   try {
-                    // Web Bluetooth koppelen gebeurt rechtstreeks vanuit deze
-                    // gebruikersactie. Als de printer al verbonden is, hergebruiken we die.
                     if (!btPrinterService.isConnected()) {
                       await btPrinterService.connect();
                     }
@@ -1495,14 +1491,11 @@ export default function App() {
                     }
 
                     await btPrinterService.printReceipt(tx, company);
-
-                    // Kleine veiligheidsmarge nadat alle printchunks verstuurd zijn.
                     await new Promise(resolve => setTimeout(resolve, 600));
                   } catch (e) {
                     console.warn("BT Print error", e);
                     alert("Ticket kon niet worden afgedrukt.");
                   } finally {
-                    // Ticketprinter meteen vrijgeven voor toestel B.
                     try {
                       await btPrinterService.disconnect();
                     } catch (e) {
@@ -1617,3 +1610,4 @@ export default function App() {
       )}
     </div>
   );
+}
