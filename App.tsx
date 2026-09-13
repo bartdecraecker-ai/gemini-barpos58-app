@@ -621,11 +621,8 @@ export default function App() {
       console.warn("Server sale sync/pull failed", e);
     }
 
-    if (btConnected) {
-      try { await btPrinterService.printReceipt(tx, company); }
-      catch (e) { console.warn("BT Print error", e); }
-    }
-
+    // Ticket wordt niet automatisch afgedrukt.
+    // Na de succesmelding krijgt de gebruiker de keuze: afdrukken of geen ticket.
     setTimeout(() => {
       setShowSuccess(false);
       setPreviewTransaction(tx);
@@ -1462,34 +1459,72 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL: TRANSACTION PREVIEW / RECEIPT */}
+      {/* MODAL: TICKET AFDRUKKEN? */}
       {previewTransaction && (
         <div className="fixed inset-0 z-[600] bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-6">
-          <div className="bg-white w-full max-w-sm rounded-[2.5rem] p-6 space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex justify-between items-center border-b pb-2">
-              <h3 className="font-bold text-sm">Kassabon Preview</h3>
-              <button onClick={() => setPreviewTransaction(null)}><X size={18} /></button>
+          <div className="bg-white w-full max-w-sm rounded-[2.5rem] p-6 space-y-5 max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between items-center border-b pb-3">
+              <div>
+                <h3 className="font-bold text-base text-slate-900">Ticket afdrukken?</h3>
+                <p className="text-[10px] text-slate-400 font-bold uppercase tracking-widest mt-1">
+                  Betaling is geregistreerd
+                </p>
+              </div>
+              <ReceiptIcon size={22} className="text-slate-300" />
             </div>
-            <Receipt transaction={previewTransaction} company={company} />
-            <button onClick={() => setPreviewTransaction(null)} className="w-full p-3 bg-slate-900 text-white rounded-xl font-bold text-xs">
-              Sluiten
-            </button>
-          </div>
-        </div>
-      )}
 
-{/* MODAL: TRANSACTION PREVIEW / RECEIPT */}
-      {previewTransaction && (
-        <div className="fixed inset-0 z-[600] bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-6">
-          <div className="bg-white w-full max-w-sm rounded-[2.5rem] p-6 space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex justify-between items-center border-b pb-2">
-              <h3 className="font-bold text-sm">Kassabon Preview</h3>
-              <button onClick={() => setPreviewTransaction(null)}><X size={18} /></button>
-            </div>
             <Receipt transaction={previewTransaction} company={company} />
-            <button onClick={() => setPreviewTransaction(null)} className="w-full p-3 bg-slate-900 text-white rounded-xl font-bold text-xs">
-              Sluiten
-            </button>
+
+            <div className="grid grid-cols-2 gap-3 pt-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const tx = previewTransaction;
+                  try {
+                    // Web Bluetooth koppelen gebeurt rechtstreeks vanuit deze
+                    // gebruikersactie. Als de printer al verbonden is, hergebruiken we die.
+                    if (!btPrinterService.isConnected()) {
+                      await btPrinterService.connect();
+                    }
+
+                    setBtConnected(btPrinterService.isConnected());
+
+                    if (!btPrinterService.isConnected()) {
+                      alert("Geen Bluetooth printer verbonden.");
+                      return;
+                    }
+
+                    await btPrinterService.printReceipt(tx, company);
+
+                    // Kleine veiligheidsmarge nadat alle printchunks verstuurd zijn.
+                    await new Promise(resolve => setTimeout(resolve, 600));
+                  } catch (e) {
+                    console.warn("BT Print error", e);
+                    alert("Ticket kon niet worden afgedrukt.");
+                  } finally {
+                    // Ticketprinter meteen vrijgeven voor toestel B.
+                    try {
+                      await btPrinterService.disconnect();
+                    } catch (e) {
+                      console.warn("BT disconnect error", e);
+                    }
+                    setBtConnected(false);
+                    setPreviewTransaction(null);
+                  }
+                }}
+                className="p-4 bg-indigo-600 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-2 shadow-md active:scale-95"
+              >
+                <Printer size={16} /> Ticket afdrukken
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPreviewTransaction(null)}
+                className="p-4 bg-slate-100 text-slate-700 rounded-xl font-black text-xs uppercase active:scale-95"
+              >
+                Geen ticket
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1582,4 +1617,3 @@ export default function App() {
       )}
     </div>
   );
-}
