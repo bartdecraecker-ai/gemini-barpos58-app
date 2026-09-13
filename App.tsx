@@ -231,6 +231,52 @@ export default function App() {
     }
   };
 
+  const deleteProduct = async (product: ManagedProduct) => {
+    if (!activeMode) return;
+
+    const ok = confirm(`Product "${product.name}" verwijderen?\n\nDit product wordt ook op andere toestellen uit ${activeMode} verwijderd.`);
+    if (!ok) return;
+
+    try {
+      const cfg = apiService.getCloudConfig();
+      const res = await fetch(
+        `https://www.krauker.be/pos-data/api.php?action=delete_product&_=${Date.now()}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({
+            productId: product.id,
+            mode: activeMode,
+            syncId: cfg?.syncId || '',
+          }),
+        }
+      );
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.status !== 'success') {
+        alert(
+          `Product kon niet centraal verwijderd worden.\n\n` +
+          `HTTP: ${res.status}\n` +
+          `Melding: ${data?.message || 'Geen geldige serverrespons'}`
+        );
+        return;
+      }
+
+      // Meteen lokaal verwijderen én expliciet in localStorage bewaren,
+      // zodat een onmiddellijke refresh het artikel niet terugbrengt.
+      const nextProducts = products.filter(x => x.id !== product.id);
+      setProducts(nextProducts);
+      await apiService.saveProducts(nextProducts);
+
+      // Ook uit een eventueel open winkelmandje verwijderen.
+      setCart(prev => prev.filter(item => item.id !== product.id));
+    } catch (e: any) {
+      console.error('Delete product error:', e);
+      alert(`Product verwijderen gaf een technische fout:\n\n${e?.message || String(e)}`);
+    }
+  };
+
   const deleteSessionFromHistory = async (sessionId: string) => {
     const sess = sessions.find(x => x.id === sessionId);
     if (!sess || !activeMode) return;
@@ -464,8 +510,21 @@ export default function App() {
       const remoteSession = delta.active_session || null;
       const remoteTransactions = (delta.transactions || []) as Transaction[];
 
-      if (delta.products?.length) {
-        setProducts(prev => mergeByIdNewest(prev, (delta.products as Product[]).map((product, index) => normalizeProduct(product, index))));
+      const deletedProductIds = new Set<string>(
+        Array.isArray((delta as any).deleted_product_ids)
+          ? ((delta as any).deleted_product_ids as string[])
+          : []
+      );
+
+      if (delta.products?.length || deletedProductIds.size > 0) {
+        setProducts(prev => {
+          const localFiltered = prev.filter(product => !deletedProductIds.has(product.id));
+          const incomingFiltered = (delta.products || [])
+            .filter((product: Product) => !deletedProductIds.has(product.id))
+            .map((product: Product, index: number) => normalizeProduct(product, index));
+
+          return mergeByIdNewest(localFiltered, incomingFiltered);
+        });
       }
       if (delta.company) {
         setCompany(delta.company as CompanyDetails);
@@ -605,8 +664,21 @@ export default function App() {
 
       const delta = await apiService.serverPullDelta();
 
-      if (delta?.products?.length) {
-        setProducts(prev => mergeByIdNewest(prev, (delta.products as Product[]).map((product, index) => normalizeProduct(product, index))));
+      const deletedProductIds = new Set<string>(
+        Array.isArray((delta as any)?.deleted_product_ids)
+          ? ((delta as any).deleted_product_ids as string[])
+          : []
+      );
+
+      if (delta?.products?.length || deletedProductIds.size > 0) {
+        setProducts(prev => {
+          const localFiltered = prev.filter(product => !deletedProductIds.has(product.id));
+          const incomingFiltered = (delta?.products || [])
+            .filter((product: Product) => !deletedProductIds.has(product.id))
+            .map((product: Product, index: number) => normalizeProduct(product, index));
+
+          return mergeByIdNewest(localFiltered, incomingFiltered);
+        });
       }
       if (delta?.transactions?.length) {
         setTransactions(prev => mergeByIdNewest(prev, delta.transactions as any));
@@ -1138,9 +1210,7 @@ export default function App() {
                         )}
                         <button onClick={() => setEditingProduct({ ...p })} className="p-2 text-slate-400 hover:text-indigo-600"><Edit2 size={16} /></button>
                         <button
-                          onClick={() => {
-                            if (confirm(`Product "${p.name}" verwijderen?`)) setProducts(products.filter(x => x.id !== p.id));
-                          }}
+                          onClick={() => deleteProduct(p)}
                           className="p-2 text-slate-400 hover:text-rose-600"
                         >
                           <Trash2 size={16} />
