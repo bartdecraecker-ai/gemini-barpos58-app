@@ -1,18 +1,48 @@
-export enum PaymentMethod {
+ export enum PaymentMethod {
   CASH = 'CASH',
   CARD = 'CARD'
 }
 
-export type VatRate = 0 | 6 | 21;
+export type VatRate = 0 | 6 | 12 | 21;
+
+export type VatRegime = 'exempt' | 'normal';
+
+export type VatKind =
+  | 'standard'
+  | 'exempt'
+  | 'deposit'
+  | 'bonus';
+
+export type FutureVatKind =
+  | 'standard'
+  | 'deposit'
+  | 'bonus'
+  | 'pending';
+
+export interface FutureVatProfile {
+  kind: FutureVatKind;
+  rate: VatRate | null;
+}
+
+export interface PosVatPolicy {
+  version: 1;
+  configuredRegime: VatRegime | 'unknown';
+  effectiveDate: string | null;
+  normalReady: boolean;
+  preparationOnly: boolean;
+  priceBasis: 'inclusive';
+  profilesAvailable: boolean;
+  profiles: Record<string, FutureVatProfile>;
+}
 
 export interface Product {
   id: string;
   name: string;
 
-  // Verkoopprijs inclusief BTW
+  // Consumentenprijs inclusief BTW waar van toepassing
   price: number;
 
-  // Toegestane BTW-tarieven
+  // Bestaand kassatarief
   vatRate: VatRate;
 
   color?: string;
@@ -36,13 +66,16 @@ export interface CartItem extends Product {
 export interface TransactionItem {
   productId: string;
 
-  // Snapshot van de verkoopgegevens op het moment van verkoop.
-  // Oude tickets blijven hierdoor correct wanneer later naam,
-  // prijs of BTW-tarief van het product wijzigt.
+  // Compatibiliteit met vorige kassa-app
+  id?: string;
+  price?: number;
+
+  // Snapshot van de verkoopgegevens
   name: string;
   quantity: number;
   unitPrice: number;
   vatRate: VatRate;
+  vatKind?: VatKind;
 
   grossTotal: number;
   netTotal: number;
@@ -53,6 +86,7 @@ export interface TransactionItem {
 
 export interface VatBreakdownLine {
   vatRate: VatRate;
+  kind?: VatKind;
   gross: number;
   net: number;
   vat: number;
@@ -64,23 +98,37 @@ export interface Transaction {
   timestamp: number;
   dateStr: string;
 
-  /**
-   * Nieuwe tickets mogen TransactionItem[] gebruiken.
-   * CartItem[] blijft tijdelijk toegelaten voor compatibiliteit
-   * met bestaande lokaal opgeslagen tickets.
-   */
   items: Array<TransactionItem | CartItem>;
 
   subtotal: number;
 
-  // Backwards compatibility
+  // Historische compatibiliteit
   vat0: number;
   vatHigh: number;
 
-  // Nieuwe BTW-structuur
+  // Uitgebreide BTW-structuur
   vat6?: number;
+  vat12?: number;
   vat21?: number;
-  vatBreakdown?: VatBreakdownLine[];
+  vatTotal?: number;
+
+  vatBreakdown?:
+    | VatBreakdownLine[]
+    | Record<
+        string,
+        {
+          gross: number;
+          net: number;
+          vat: number;
+        }
+      >;
+
+  // BTW-stelsel op het moment van verkoop
+  vatRegime?: VatRegime;
+
+  // Afzonderlijke totalen
+  depositTotal?: number;
+  exemptTotal?: number;
 
   total: number;
   paymentMethod: PaymentMethod;
@@ -121,13 +169,23 @@ export interface DailySummary {
   cashTotal: number;
   cardTotal: number;
 
-  // Backwards compatibility
+  // Historische compatibiliteit
   vat0Total: number;
   vatHighTotal: number;
 
-  // Nieuwe BTW-totalen
+  // Uitgebreide BTW-totalen
   vat6Total?: number;
+  vat12Total?: number;
   vat21Total?: number;
+  vatBreakdown?: VatBreakdownLine[];
+
+  // Historische tickets afzonderlijk bewaren
+  legacyTicketCount?: number;
+  legacyGross?: number;
+  legacyVat0Gross?: number;
+  legacyVat6?: number;
+  legacyVat12?: number;
+  legacyVat21?: number;
 
   productSales?: Record<string, number>;
   firstTicketId?: string;
