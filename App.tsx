@@ -7,7 +7,8 @@ import {
   UserPlus, UserMinus, Receipt as ReceiptIcon, Package, RotateCcw, Share
 } from 'lucide-react';
 import { PaymentMethod, CloudConfig } from './types.ts';
-import type { Product, CartItem, Transaction, CompanyDetails, SalesSession, DailySummary } from './types.ts';
+import type { Product, CartItem, Transaction, CompanyDetails, SalesSession, DailySummary, PosVatPolicy } from './types.ts';
+import { calculateCart, normalizeVatRate, regimeForSales, lineKind, vatLabel, summarizeFiscal } from './services/vat.ts';
 import { DEFAULT_COMPANY, INITIAL_PRODUCTS, AVAILABLE_COLORS } from './constants.ts';
 import { Receipt } from './components/Receipt.tsx';
 import { apiService } from './services/api.ts';
@@ -19,14 +20,6 @@ type ManagedProduct = Product & {
   trackStock?: boolean;
   lowStockThreshold?: number;
   sortOrder?: number;
-};
-
-const SUPPORTED_VAT_RATES = [0, 6, 21] as const;
-type VatRate = typeof SUPPORTED_VAT_RATES[number];
-
-const normalizeVatRate = (value: unknown): VatRate => {
-  const n = Number(value);
-  return n === 6 || n === 21 ? n : 0;
 };
 
 const productIsActive = (product: ManagedProduct) => product.active !== false;
@@ -54,6 +47,7 @@ export default function App() {
 
   const [products, setProducts] = useState<ManagedProduct[]>([]);
   const [cart, setCart] = useState<CartItem[]>([]);
+  const [vatPolicy, setVatPolicy] = useState<PosVatPolicy | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [sessions, setSessions] = useState<SalesSession[]>([]);
   const [company, setCompany] = useState<CompanyDetails>(DEFAULT_COMPANY);
@@ -125,6 +119,7 @@ export default function App() {
 
   const loadContextData = async () => {
     if (!activeMode) return;
+    setVatPolicy(apiService.getVatPolicy());
     setIsInitialLoading(true);
 
     try {
@@ -178,6 +173,7 @@ export default function App() {
         setSyncStatus(success ? 'SUCCESS' : 'ERROR');
       } else {
         const data = await apiService.pullFromCloud(cloudConfig);
+        if(apiService.getActiveMode()===activeMode)setVatPolicy(apiService.getVatPolicy());
         if (data) {
           setProducts((data.products || []).map((product: Product, index: number) => normalizeProduct(product, index)));
           setCompany(data.company);
@@ -361,44 +357,13 @@ export default function App() {
     }
   };
 
-  const totals = useMemo(() => {
-    const vatBreakdown: Record<VatRate, { gross: number; net: number; vat: number }> = {
-      0: { gross: 0, net: 0, vat: 0 },
-      6: { gross: 0, net: 0, vat: 0 },
-      21: { gross: 0, net: 0, vat: 0 },
-    };
-
-    let total = 0;
-
-    cart.forEach(item => {
-      const gross = Number(item.price || 0) * Number(item.quantity || 0);
-      const rate = normalizeVatRate((item as any).vatRate);
-      const vat = rate === 0 ? 0 : gross - (gross / (1 + rate / 100));
-      const net = gross - vat;
-
-      total += gross;
-      vatBreakdown[rate].gross += gross;
-      vatBreakdown[rate].net += net;
-      vatBreakdown[rate].vat += vat;
-    });
-
-    const vatTotal = vatBreakdown[0].vat + vatBreakdown[6].vat + vatBreakdown[21].vat;
-    const netTotal = total - vatTotal;
-
-    return {
-      total,
-      sub: netTotal,
-      vatTotal,
-      vatBreakdown,
-      // Legacy velden behouden voor bestaande Receipt/api-code.
-      v0: vatBreakdown[0].gross,
-      v6: vatBreakdown[6].vat,
-      vHigh: vatBreakdown[21].vat,
-    };
-  }, [cart]);
+  const salesRegime = regimeForSales(vatPolicy);
+  const totals = useMemo(() => calculateCart(cart, salesRegime, vatPolicy), [cart, salesRegime, vatPolicy]);
+  const cartVatLabel = (item:CartItem) => {const f=lineKind(item,salesRegime,vatPolicy);return f.pending?'Tarief onbekend':vatLabel(f.kind,f.rate);};
 
   const initiatePayment = (method: PaymentMethod) => {
     if (!currentSession || cart.length === 0) return;
+    if (!salesRegime || totals.errors.length) { alert(totals.errors.join('\n')||'BTW-regeling nog niet vrijgegeven.'); return; }
     if (!company.sellerName) {
       setShowSalesmanSelection(true);
       return;
@@ -505,6 +470,7 @@ export default function App() {
     syncInProgressRef.current = true;
     try {
       const delta = await apiService.serverPullDelta();
+      if(apiService.getActiveMode()===activeMode)setVatPolicy(apiService.getVatPolicy());
       if (!delta) return;
 
       const remoteSession = delta.active_session || null;
@@ -627,23 +593,28 @@ export default function App() {
 
   const finalizePayment = async (method: PaymentMethod) => {
     setIsPendingCardConfirmation(false);
-
+    if (!currentSession || !cart.length || !salesRegime || totals.errors.length) {
+      alert(totals.errors.join('\n')||'Geen geldige verkoop. Controleer een eventuele terminalbetaling.');
+      return;
+    }
     const now = Date.now();
     const tx: Transaction = {
       id: `TX-${now}`,
       sessionId: currentSession!.id,
       timestamp: now,
       dateStr: new Date(now).toLocaleDateString('nl-NL'),
-      items: [...cart],
+      items: totals.items,
+      vatRegime: salesRegime,
+      depositTotal: totals.depositTotal,
+      exemptTotal: totals.exemptTotal,
       subtotal: totals.sub,
       vat0: totals.v0,
       vatHigh: totals.vHigh,
-      ...({
-        vat6: totals.v6,
-        vat21: totals.vHigh,
-        vatTotal: totals.vatTotal,
-        vatBreakdown: totals.vatBreakdown,
-      } as any),
+      vat6: totals.v6,
+      vat12: totals.v12,
+      vat21: totals.vHigh,
+      vatTotal: totals.vatTotal,
+      vatBreakdown: totals.rows,
       total: totals.total,
       paymentMethod: method,
       salesmanName: company.sellerName,
@@ -663,6 +634,7 @@ export default function App() {
       }
 
       const delta = await apiService.serverPullDelta();
+      if(apiService.getActiveMode()===activeMode)setVatPolicy(apiService.getVatPolicy());
 
       const deletedProductIds = new Set<string>(
         Array.isArray((delta as any)?.deleted_product_ids)
@@ -727,8 +699,10 @@ export default function App() {
       ...({
         vat6Total: sessionTx.reduce((sum, t) => sum + Number((t as any).vat6 || 0), 0),
         vat21Total: sessionTx.reduce((sum, t) => sum + Number((t as any).vat21 ?? t.vatHigh ?? 0), 0),
+        vat12Total: sessionTx.reduce((sum,t)=>sum+Number(t.vat12||0),0),
       } as any),
       productSales: prodCounts,
+      ...summarizeFiscal(sessionTx),
     };
 
     const closed: SalesSession = {
@@ -797,11 +771,11 @@ export default function App() {
           <p className="text-slate-500 text-[10px] uppercase tracking-[0.3em] font-black mt-2">Simultaan Beheer</p>
         </div>
         <div className="grid grid-cols-1 gap-4 w-full max-w-xs">
-          <button onClick={() => { apiService.setActiveMode('SHOP'); setActiveMode('SHOP'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-amber-500 group transition-all active:scale-95">
+          <button onClick={() => { apiService.setActiveMode('SHOP'); setVatPolicy(apiService.getVatPolicy()); setActiveMode('SHOP'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-amber-500 group transition-all active:scale-95">
             <h3 className="font-bold text-xl text-slate-900 group-hover:text-white transition-colors">Shop</h3>
             <Store size={28} className="text-amber-500 group-hover:text-white transition-colors" />
           </button>
-          <button onClick={() => { apiService.setActiveMode('TOUR'); setActiveMode('TOUR'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-indigo-500 group transition-all active:scale-95">
+          <button onClick={() => { apiService.setActiveMode('TOUR'); setVatPolicy(apiService.getVatPolicy()); setActiveMode('TOUR'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-indigo-500 group transition-all active:scale-95">
             <h3 className="font-bold text-xl text-slate-900 group-hover:text-white transition-colors">Event / Tour</h3>
             <MapPin size={28} className="text-indigo-500 group-hover:text-white transition-colors" />
           </button>
@@ -965,6 +939,7 @@ export default function App() {
 
                           // Misschien bestaat er centraal al een shift van een ander toestel.
                           const delta = await apiService.serverPullDelta();
+      if(apiService.getActiveMode()===activeMode)setVatPolicy(apiService.getVatPolicy());
                           if (delta?.active_session && delta.active_session.id !== sess.id) {
                             localStorage.removeItem(pendingOpenKey());
                             setCurrentSession(delta.active_session);
@@ -1008,7 +983,7 @@ export default function App() {
                     <div key={item.id} className="flex items-center justify-between p-3.5 bg-slate-50 rounded-[1.25rem] border border-slate-200 animate-in slide-in-from-right-4">
                       <div className="flex-1">
                         <div className="font-bold text-xs text-slate-800">{item.name}</div>
-                        <div className="text-[9px] text-slate-400 font-mono">€{item.price.toFixed(2)} | BTW {item.vatRate}%</div>
+                        <div className="text-[9px] text-slate-400 font-mono">€{item.price.toFixed(2)} | {cartVatLabel(item)}</div>
                       </div>
                       <div className="flex items-center gap-3 bg-white p-1 rounded-xl border shadow-sm">
                         <button onClick={() => {
@@ -1056,26 +1031,23 @@ export default function App() {
                       <div className="text-[10px] text-white/40 font-black uppercase tracking-[0.2em] mb-1">Totaal</div>
                       <div className="text-4xl font-black font-mono tracking-tighter tabular-nums">€{totals.total.toFixed(2)}</div>
                     </div>
-                    <div className="text-[10px] text-white/30 font-bold uppercase">BTW Incl.</div>
+                    <div className="text-[10px] text-white/30 font-bold uppercase">{salesRegime==='exempt'?'BTW vrijgesteld':salesRegime==='normal'?'BTW incl.':'BTW geblokkeerd'}</div>
                   </div>
                   {cart.length > 0 && (
                     <div className="grid grid-cols-3 gap-2 px-2 text-[9px] font-mono text-white/55">
-                      {[0, 6, 21].map(rate => {
-                        const row = totals.vatBreakdown[rate as VatRate];
-                        if (!row || row.gross <= 0) return null;
-                        return (
-                          <div key={rate} className="bg-white/5 rounded-lg px-2 py-1 text-center">
-                            BTW {rate}%: €{row.vat.toFixed(2)}
-                          </div>
-                        );
-                      })}
+                      {totals.rows.filter(row=>row.gross!==0).map(row=>(
+                        <div key={row.kind+':'+row.vatRate} className="bg-white/5 rounded-lg px-2 py-1 text-center">
+                          {vatLabel(row.kind,row.vatRate)}: €{(row.kind==='standard'?row.vat:row.gross).toFixed(2)}
+                        </div>
+                      ))}
                     </div>
                   )}
+                  {totals.errors.length>0&&<div className="text-xs text-amber-300">{totals.errors.join(" · ")}</div>}
                   <div className="grid grid-cols-2 gap-4">
-                    <button onClick={() => initiatePayment(PaymentMethod.CASH)} disabled={cart.length === 0} className="bg-emerald-600 text-white h-16 rounded-2xl font-black uppercase text-sm flex items-center justify-center gap-3 shadow-xl active:scale-95 disabled:opacity-50 transition-all border-b-4 border-emerald-800 font-bold">
+                    <button onClick={() => initiatePayment(PaymentMethod.CASH)} disabled={cart.length === 0 || !salesRegime || totals.errors.length > 0} className="bg-emerald-600 text-white h-16 rounded-2xl font-black uppercase text-sm flex items-center justify-center gap-3 shadow-xl active:scale-95 disabled:opacity-50 transition-all border-b-4 border-emerald-800 font-bold">
                       <Banknote size={20} /> Contant
                     </button>
-                    <button onClick={() => initiatePayment(PaymentMethod.CARD)} disabled={cart.length === 0} className="bg-sky-600 text-white h-16 rounded-2xl font-black uppercase text-sm flex items-center justify-center gap-3 shadow-xl active:scale-95 disabled:opacity-50 transition-all border-b-4 border-sky-800 font-bold">
+                    <button onClick={() => initiatePayment(PaymentMethod.CARD)} disabled={cart.length === 0 || !salesRegime || totals.errors.length > 0} className="bg-sky-600 text-white h-16 rounded-2xl font-black uppercase text-sm flex items-center justify-center gap-3 shadow-xl active:scale-95 disabled:opacity-50 transition-all border-b-4 border-sky-800 font-bold">
                       <CreditCard size={20} /> Kaart
                     </button>
                   </div>
@@ -1198,7 +1170,7 @@ export default function App() {
                       <div className="min-w-0">
                         <div className="font-bold text-xs truncate">{p.name || 'Naamloos product'}</div>
                         <div className="text-[10px] text-slate-400">
-                          €{Number(p.price || 0).toFixed(2)} · BTW {normalizeVatRate(p.vatRate)}% · {productTracksStock(p) ? `Stock ${p.stock ?? 0}` : 'Geen stockopvolging'}
+                          €{Number(p.price || 0).toFixed(2)} · Kassatarief {normalizeVatRate(p.vatRate)}% · {productTracksStock(p) ? `Stock ${p.stock ?? 0}` : 'Geen stockopvolging'}
                         </div>
                       </div>
                       <div className="flex gap-1 shrink-0">
@@ -1419,14 +1391,14 @@ export default function App() {
               className="w-full bg-slate-50 border p-3 rounded-xl font-bold text-sm"
             />
             <div className="space-y-2">
-              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">BTW-tarief</label>
+              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Bestaand kassatarief (voorbereiding via Admin)</label>
               <select
                 value={normalizeVatRate(editingProduct.vatRate)}
                 onChange={e => setEditingProduct({ ...editingProduct, vatRate: normalizeVatRate(e.target.value) })}
                 className="w-full bg-slate-50 border p-3 rounded-xl font-bold text-sm"
               >
                 <option value={0}>0% BTW</option>
-                <option value={6}>6% BTW – niet-alcoholisch</option>
+                <option value={6}>6% BTW</option>
                 <option value={21}>21% BTW – alcoholisch</option>
               </select>
             </div>
@@ -1632,6 +1604,17 @@ export default function App() {
             </div>
 
             {/* Productverkopen specificatie uit Stap 2 */}
+            {previewSession.summary?.vatBreakdown && (
+              <div className="border-t pt-3 space-y-1 text-xs">
+                <div className="font-bold">BTW-overzicht</div>
+                {previewSession.summary.vatBreakdown.map(row=>(
+                  <div key={row.kind+':'+row.vatRate} className="flex justify-between gap-2">
+                    <span>{vatLabel(row.kind,row.vatRate)}</span><span>Bruto €{row.gross.toFixed(2)} · BTW €{row.vat.toFixed(2)}</span>
+                  </div>
+                ))}
+                {!!previewSession.summary.legacyTicketCount&&<div>Historische tickets (zonder btw-stelsel): {previewSession.summary.legacyTicketCount} · €{Number(previewSession.summary.legacyGross||0).toFixed(2)}</div>}
+              </div>
+            )}
             {previewSession.summary?.productSales && Object.keys(previewSession.summary.productSales).length > 0 ? (
               <div className="space-y-1 text-xs pt-2">
                 <span className="font-bold text-[10px] uppercase text-slate-400 block mb-1">Verkochte Producten:</span>
