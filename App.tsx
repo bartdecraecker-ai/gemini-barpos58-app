@@ -235,16 +235,21 @@ export default function App() {
 
     try {
       const cfg = apiService.getCloudConfig();
+      const syncId = (cfg?.syncId || '').trim();
+      if (!syncId) {
+        alert('Stel eerst de synchronisatiecode voor deze kassa in.');
+        return;
+      }
       const res = await fetch(
         `https://www.krauker.be/pos-data/api.php?action=delete_product&_=${Date.now()}`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Krauker-Sync': syncId },
           cache: 'no-store',
+          redirect: 'error',
           body: JSON.stringify({
             productId: product.id,
             mode: activeMode,
-            syncId: cfg?.syncId || '',
           }),
         }
       );
@@ -288,16 +293,21 @@ export default function App() {
       // Rechtstreeks naar de centrale API, zodat deze functie niet afhankelijk is
       // van een mogelijk oudere services/api.ts in de browserbundel.
       const cfg = apiService.getCloudConfig();
+      const syncId = (cfg?.syncId || '').trim();
+      if (!syncId) {
+        alert('Stel eerst de synchronisatiecode voor deze kassa in.');
+        return;
+      }
       const res = await fetch(
         `https://www.krauker.be/pos-data/api.php?action=delete_session&_=${Date.now()}`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Krauker-Sync': syncId },
           cache: 'no-store',
+          redirect: 'error',
           body: JSON.stringify({
             sessionId,
             mode: activeMode,
-            syncId: cfg?.syncId || '',
           }),
         }
       );
@@ -320,8 +330,8 @@ export default function App() {
 
       // Server onmiddellijk opnieuw controleren.
       const verify = await fetch(
-        `https://www.krauker.be/pos-data/api.php?action=get_delta&mode=${encodeURIComponent(activeMode)}&syncId=${encodeURIComponent(cfg?.syncId || '')}&_=${Date.now()}`,
-        { cache: 'no-store' }
+        `https://www.krauker.be/pos-data/api.php?action=get_delta&mode=${encodeURIComponent(activeMode)}&_=${Date.now()}`,
+        { cache: 'no-store', redirect: 'error', headers: { 'X-Krauker-Sync': syncId } }
       );
       const delta = await verify.json().catch(() => null);
 
@@ -771,11 +781,11 @@ export default function App() {
           <p className="text-slate-500 text-[10px] uppercase tracking-[0.3em] font-black mt-2">Simultaan Beheer</p>
         </div>
         <div className="grid grid-cols-1 gap-4 w-full max-w-xs">
-          <button onClick={() => { apiService.setActiveMode('SHOP'); setVatPolicy(apiService.getVatPolicy()); setActiveMode('SHOP'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-amber-500 group transition-all active:scale-95">
+          <button onClick={() => { apiService.setActiveMode('SHOP'); setCloudConfig(apiService.getCloudConfig()); setSyncStatus('IDLE'); setIsInitialLoading(true); setVatPolicy(apiService.getVatPolicy()); setActiveMode('SHOP'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-amber-500 group transition-all active:scale-95">
             <h3 className="font-bold text-xl text-slate-900 group-hover:text-white transition-colors">Shop</h3>
             <Store size={28} className="text-amber-500 group-hover:text-white transition-colors" />
           </button>
-          <button onClick={() => { apiService.setActiveMode('TOUR'); setVatPolicy(apiService.getVatPolicy()); setActiveMode('TOUR'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-indigo-500 group transition-all active:scale-95">
+          <button onClick={() => { apiService.setActiveMode('TOUR'); setCloudConfig(apiService.getCloudConfig()); setSyncStatus('IDLE'); setIsInitialLoading(true); setVatPolicy(apiService.getVatPolicy()); setActiveMode('TOUR'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-indigo-500 group transition-all active:scale-95">
             <h3 className="font-bold text-xl text-slate-900 group-hover:text-white transition-colors">Event / Tour</h3>
             <MapPin size={28} className="text-indigo-500 group-hover:text-white transition-colors" />
           </button>
@@ -868,7 +878,7 @@ export default function App() {
             </div>
           </div>
 
-          <button onClick={() => { setActiveMode(null); setIsAuthenticated(false); }} className="text-white/20 hover:text-white transition-colors">
+          <button onClick={() => { apiService.setActiveMode(null); setActiveMode(null); setIsAuthenticated(false); }} className="text-white/20 hover:text-white transition-colors">
             <RefreshCcw size={14} />
           </button>
         </div>
@@ -1251,7 +1261,8 @@ export default function App() {
               <h3 className="font-bold text-lg text-slate-900">Cloud Sync</h3>
               <div className="space-y-3">
                 <input
-                  type="text"
+                  type="password"
+                  autoComplete="new-password"
                   value={cloudConfig.syncId || ''}
                   onChange={e => setCloudConfig({ ...cloudConfig, syncId: e.target.value })}
                   placeholder="Sync ID Key"
