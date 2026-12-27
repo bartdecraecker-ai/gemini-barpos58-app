@@ -333,20 +333,17 @@ export const apiService = {
       mode
     });
 
-    if (config.syncId) {
-
-      params.set(
-        'syncId',
-        cleanSyncId(config.syncId)
-      );
-    }
+    const syncId = cleanSyncId(config.syncId);
+    if (!syncId) return null;
 
     try {
 
       const res = await fetch(
         `${SERVER_URL}?${params.toString()}`,
         {
-          cache: 'no-store'
+          cache: 'no-store',
+          redirect: 'error',
+          headers: { 'X-Krauker-Sync': syncId }
         }
       );
 
@@ -396,6 +393,8 @@ export const apiService = {
     if (!mode) return false;
 
     const config = this.getCloudConfig();
+    const syncId = cleanSyncId(config.syncId);
+    if (!syncId) return false;
 
     try {
 
@@ -404,14 +403,15 @@ export const apiService = {
         {
           method: 'POST',
 
+          redirect: 'error',
           headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            'X-Krauker-Sync': syncId
           },
 
           body: JSON.stringify({
             transaction,
-            mode,
-            syncId: cleanSyncId(config.syncId)
+            mode
           })
         }
       );
@@ -455,6 +455,8 @@ export const apiService = {
     if (!mode || !session) return false;
 
     const config = this.getCloudConfig();
+    const syncId = cleanSyncId(config.syncId);
+    if (!syncId) return false;
 
     try {
 
@@ -463,14 +465,15 @@ export const apiService = {
         {
           method: 'POST',
 
+          redirect: 'error',
           headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            'X-Krauker-Sync': syncId
           },
 
           body: JSON.stringify({
             session,
-            mode,
-            syncId: cleanSyncId(config.syncId)
+            mode
           })
         }
       );
@@ -513,7 +516,8 @@ export const apiService = {
 
     const mode = this.getActiveMode();
 
-    if (!mode || !config.syncId) {
+    const syncId = cleanSyncId(config.syncId);
+    if (!mode || !syncId) {
       return false;
     }
 
@@ -523,8 +527,7 @@ export const apiService = {
         products,
         company,
         timestamp: Date.now(),
-        mode,
-        syncId: cleanSyncId(config.syncId)
+        mode
       };
 
       const res = await fetch(
@@ -532,8 +535,10 @@ export const apiService = {
         {
           method: 'POST',
 
+          redirect: 'error',
           headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            'X-Krauker-Sync': syncId
           },
 
           body: JSON.stringify(payload)
