@@ -53,7 +53,8 @@ export default function App() {
   const [company, setCompany] = useState<CompanyDetails>(DEFAULT_COMPANY);
 
   // Cloud Sync State
-  const [cloudConfig, setCloudConfig] = useState<CloudConfig>(() => apiService.getCloudConfig());
+  const [cloudConfig, setCloudConfig] = useState<CloudConfig>({ syncId: '', isAutoSync: false });
+  const [syncIdDraft, setSyncIdDraft] = useState('');
   const [syncStatus, setSyncStatus] = useState<'IDLE' | 'SYNCING' | 'SUCCESS' | 'ERROR'>('IDLE');
 
   const [activeTab, setActiveTab] = useState<'POS' | 'REPORTS' | 'SETTINGS'>('POS');
@@ -97,6 +98,42 @@ export default function App() {
 
     return () => clearInterval(interval);
   }, []);
+
+  // De React-configuratie hoort altijd bij de gekozen kassamodus. Lees hem
+  // voordat de login en de auto-sync van die modus kunnen starten.
+  const selectMode = (mode: AppMode) => {
+    apiService.setActiveMode(mode);
+    const config = apiService.getCloudConfig();
+    setCloudConfig(config);
+    setSyncIdDraft(config.syncId || '');
+    setSyncStatus('IDLE');
+    setIsInitialLoading(true);
+    setActiveTab('POS');
+    setVatPolicy(apiService.getVatPolicy());
+    setActiveMode(mode);
+  };
+
+  const leaveMode = () => {
+    apiService.setActiveMode(null);
+    setIsAuthenticated(false);
+    setActiveMode(null);
+    setCloudConfig({ syncId: '', isAutoSync: false });
+    setSyncIdDraft('');
+    setSyncStatus('IDLE');
+    setPinInput('');
+  };
+
+  const saveSyncId = () => {
+    const syncId = syncIdDraft.trim();
+    if (!activeMode || apiService.getActiveMode() !== activeMode || !syncId) return;
+    // Eerst de code volledig bewaren; niet synchroniseren tijdens het typen.
+    // Na een nieuwe code eerst ophalen, zodat een oude productlijst niet
+    // meteen naar de server wordt gepusht.
+    const next = { ...cloudConfig, syncId, isAutoSync: false };
+    apiService.setCloudConfig(next);
+    setCloudConfig(next);
+    setSyncStatus('IDLE');
+  };
 
   const handlePinDigit = (digit: string) => {
     if (pinInput.length < 4) {
@@ -149,7 +186,7 @@ export default function App() {
   useEffect(() => { loadContextData(); }, [activeMode]);
 
   useEffect(() => {
-    if (isAuthenticated && activeMode && !isInitialLoading && (products.length > 0 || company.name)) {
+    if (isAuthenticated && activeMode && apiService.getActiveMode() === activeMode && !isInitialLoading && (products.length > 0 || company.name)) {
       apiService.saveProducts(products);
       apiService.saveCompany(company);
       apiService.saveTransactions(transactions);
@@ -164,16 +201,18 @@ export default function App() {
   }, [products, company, transactions, sessions, cloudConfig, isAuthenticated, activeMode, isInitialLoading]);
 
   const performSync = async (type: 'PUSH' | 'PULL') => {
-    if (!cloudConfig.syncId) return;
+    if (!cloudConfig.syncId || !activeMode || apiService.getActiveMode() !== activeMode) return;
     setSyncStatus('SYNCING');
 
     try {
       if (type === 'PUSH') {
         const success = await apiService.pushToCloud(cloudConfig, products, company);
+        if (apiService.getActiveMode() !== activeMode) return;
         setSyncStatus(success ? 'SUCCESS' : 'ERROR');
       } else {
         const data = await apiService.pullFromCloud(cloudConfig);
-        if(apiService.getActiveMode()===activeMode)setVatPolicy(apiService.getVatPolicy());
+        if (apiService.getActiveMode() !== activeMode) return;
+        setVatPolicy(apiService.getVatPolicy());
         if (data) {
           setProducts((data.products || []).map((product: Product, index: number) => normalizeProduct(product, index)));
           setCompany(data.company);
@@ -183,10 +222,11 @@ export default function App() {
         }
       }
     } catch (e) {
+      if (apiService.getActiveMode() !== activeMode) return;
       setSyncStatus('ERROR');
     }
 
-    setTimeout(() => setSyncStatus('IDLE'), 3000);
+    setTimeout(() => { if (apiService.getActiveMode() === activeMode) setSyncStatus('IDLE'); }, 3000);
   };
 
   const handleResetToDefaults = async () => {
@@ -484,7 +524,8 @@ export default function App() {
     syncInProgressRef.current = true;
     try {
       const delta = await apiService.serverPullDelta();
-      if(apiService.getActiveMode()===activeMode)setVatPolicy(apiService.getVatPolicy());
+      if (apiService.getActiveMode() !== activeMode) return;
+      setVatPolicy(apiService.getVatPolicy());
       if (!delta) return;
 
       const remoteSession = delta.active_session || null;
@@ -508,6 +549,30 @@ export default function App() {
       }
       if (delta.company) {
         setCompany(delta.company as CompanyDetails);
+      }
+
+      if (remoteSession) {
+        const pendingCloseId = localStorage.getItem(pendingCloseKey());
+        const localClosed = pendingCloseId === remoteSession.id
+          ? sessionsRef.current.find(s => s.id === pendingCloseId && s.status === 'CLOSED') : undefined;
+        if (localClosed) {
+          // Verzend eventueel ontbrekende tickets vóór de sluiting. Een
+          // bevestigde sale is idempotent op de server.
+          const remoteIds = new Set(remoteTransactions.map(t => t.id));
+          for (const tx of transactionsRef.current.filter(t => t.sessionId === remoteSession.id && !remoteIds.has(t.id))) {
+            if (apiService.getActiveMode() !== activeMode || !(await apiService.serverPushSale(tx))) return;
+          }
+          if (apiService.getActiveMode() !== activeMode) return;
+          const closeOk = await apiService.serverPushSession(localClosed);
+          if (apiService.getActiveMode() !== activeMode) return;
+          if (closeOk) {
+            localStorage.removeItem(pendingCloseKey());
+            localStorage.removeItem(pendingOpenKey());
+            lastServerSessionIdRef.current = null;
+            setCurrentSession(null);
+          }
+          return;
+        }
       }
 
       // Synchroniseer ook altijd de volledige shift-historiek.
@@ -538,18 +603,6 @@ export default function App() {
         // Een lokaal geopende shift die intussen door de server is bevestigd.
         if (localStorage.getItem(pendingOpenKey()) === remoteSession.id) {
           localStorage.removeItem(pendingOpenKey());
-        }
-
-        // Als dit toestel de shift offline sloot, probeer de sluiting opnieuw.
-        const pendingCloseId = localStorage.getItem(pendingCloseKey());
-        if (pendingCloseId === remoteSession.id) {
-          const localClosed = sessionsRef.current.find(
-            s => s.id === remoteSession.id && s.status === 'CLOSED'
-          );
-          if (localClosed) {
-            const closeOk = await apiService.serverPushSession(localClosed);
-            if (closeOk) localStorage.removeItem(pendingCloseKey());
-          }
         }
 
         // Push alleen lokale tickets van de centrale actieve shift die de server nog niet kent.
@@ -585,8 +638,9 @@ export default function App() {
           lastServerSessionIdRef.current = null;
         }
 
-        // Als de server geen actieve shift meer heeft, is een pending close afgehandeld.
-        if (pendingCloseId) {
+        // Geen actieve shift betekent nog niet dat de sluiting gelukt is.
+        // Houd de markering vast tot dezelfde shift centraal CLOSED staat.
+        if (pendingCloseId && delta.sessions?.some(s => s.id === pendingCloseId && s.status === 'CLOSED')) {
           localStorage.removeItem(pendingCloseKey());
         }
       }
@@ -748,15 +802,28 @@ export default function App() {
     setIsClosingSession(false);
     setActiveTab('REPORTS');
 
+    localStorage.setItem(pendingCloseKey(), closed.id);
     (async () => {
       try {
+        // Schrijf eerst eventuele lokale tickets weg om een te vroeg gesloten
+        // centraal archief te vermijden.
+        for (const tx of sessionTx) {
+          if (apiService.getActiveMode() !== activeMode) return;
+          if (!(await apiService.serverPushSale(tx))) {
+            if (apiService.getActiveMode() === activeMode) alert('Shift lokaal afgesloten, maar tickets zijn nog niet centraal bevestigd. Wacht op synchronisatie.');
+            return;
+          }
+        }
+        if (apiService.getActiveMode() !== activeMode) return;
         const ok = await apiService.serverPushSession(closed);
+        if (apiService.getActiveMode() !== activeMode) return;
         if (ok) {
           localStorage.removeItem(pendingCloseKey());
           localStorage.removeItem(pendingOpenKey());
           lastServerSessionIdRef.current = null;
         } else {
           localStorage.setItem(pendingCloseKey(), closed.id);
+          alert('Shift lokaal afgesloten, maar nog niet centraal bevestigd. Controleer de synchronisatiecode en wacht op synchronisatie.');
         }
       } catch (e) {
         localStorage.setItem(pendingCloseKey(), closed.id);
@@ -798,11 +865,11 @@ export default function App() {
           <p className="text-slate-500 text-[10px] uppercase tracking-[0.3em] font-black mt-2">Simultaan Beheer</p>
         </div>
         <div className="grid grid-cols-1 gap-4 w-full max-w-xs">
-          <button onClick={() => { apiService.setActiveMode('SHOP'); setVatPolicy(apiService.getVatPolicy()); setActiveMode('SHOP'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-amber-500 group transition-all active:scale-95">
+          <button onClick={() => selectMode('SHOP')} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-amber-500 group transition-all active:scale-95">
             <h3 className="font-bold text-xl text-slate-900 group-hover:text-white transition-colors">Shop</h3>
             <Store size={28} className="text-amber-500 group-hover:text-white transition-colors" />
           </button>
-          <button onClick={() => { apiService.setActiveMode('TOUR'); setVatPolicy(apiService.getVatPolicy()); setActiveMode('TOUR'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-indigo-500 group transition-all active:scale-95">
+          <button onClick={() => selectMode('TOUR')} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-indigo-500 group transition-all active:scale-95">
             <h3 className="font-bold text-xl text-slate-900 group-hover:text-white transition-colors">Event / Tour</h3>
             <MapPin size={28} className="text-indigo-500 group-hover:text-white transition-colors" />
           </button>
@@ -852,7 +919,7 @@ export default function App() {
             ))}
           </div>
 
-          <button onClick={() => { apiService.setActiveMode(null); setIsAuthenticated(false); setActiveMode(null); }} className="text-slate-400 text-xs font-bold uppercase tracking-widest py-2">
+          <button onClick={leaveMode} className="text-slate-400 text-xs font-bold uppercase tracking-widest py-2">
             Terug naar Selectie
           </button>
         </div>
@@ -895,7 +962,7 @@ export default function App() {
             </div>
           </div>
 
-          <button onClick={() => { setActiveMode(null); setIsAuthenticated(false); }} className="text-white/20 hover:text-white transition-colors">
+          <button onClick={leaveMode} className="text-white/20 hover:text-white transition-colors">
             <RefreshCcw size={14} />
           </button>
         </div>
@@ -1278,12 +1345,16 @@ export default function App() {
               <h3 className="font-bold text-lg text-slate-900">Cloud Sync</h3>
               <div className="space-y-3">
                 <input
-                  type="text"
-                  value={cloudConfig.syncId || ''}
-                  onChange={e => setCloudConfig({ ...cloudConfig, syncId: e.target.value })}
+                  type="password"
+                  value={syncIdDraft}
+                  onChange={e => setSyncIdDraft(e.target.value)}
                   placeholder="Sync ID Key"
                   className="w-full bg-slate-50 border p-3 rounded-xl text-sm font-bold font-mono"
                 />
+                <button onClick={saveSyncId} disabled={!syncIdDraft.trim() || syncIdDraft.trim() === cloudConfig.syncId}
+                  className="w-full bg-indigo-50 text-indigo-600 p-3 rounded-xl text-xs font-bold disabled:opacity-40">
+                  Synchronisatiecode opslaan ({activeMode})
+                </button>
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-600">Automatische Sync</span>
                   <input
