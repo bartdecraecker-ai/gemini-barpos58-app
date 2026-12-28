@@ -235,21 +235,16 @@ export default function App() {
 
     try {
       const cfg = apiService.getCloudConfig();
-      const syncId = (cfg?.syncId || '').trim();
-      if (!syncId) {
-        alert('Stel eerst de synchronisatiecode voor deze kassa in.');
-        return;
-      }
       const res = await fetch(
         `https://www.krauker.be/pos-data/api.php?action=delete_product&_=${Date.now()}`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Krauker-Sync': syncId },
+          headers: { 'Content-Type': 'application/json' },
           cache: 'no-store',
-          redirect: 'error',
           body: JSON.stringify({
             productId: product.id,
             mode: activeMode,
+            syncId: cfg?.syncId || '',
           }),
         }
       );
@@ -285,7 +280,7 @@ export default function App() {
     const ok = confirm(
       `Shift verwijderen?\n\nID: ${sess.id.slice(-8)}\nDatum: ${
         sess.endTime ? new Date(sess.endTime).toLocaleDateString('nl-NL') : ''
-      }\n\nLet op: bijhorende tickets van deze shift worden ook verwijderd op alle toestellen.`
+      }\n\nLet op: bijhorende tickets worden verwijderd op alle toestellen. De voorraad van verkochte artikelen wordt teruggeboekt. Gebruik dit alleen voor foutieve of testshifts.`
     );
     if (!ok) return;
 
@@ -293,21 +288,16 @@ export default function App() {
       // Rechtstreeks naar de centrale API, zodat deze functie niet afhankelijk is
       // van een mogelijk oudere services/api.ts in de browserbundel.
       const cfg = apiService.getCloudConfig();
-      const syncId = (cfg?.syncId || '').trim();
-      if (!syncId) {
-        alert('Stel eerst de synchronisatiecode voor deze kassa in.');
-        return;
-      }
       const res = await fetch(
         `https://www.krauker.be/pos-data/api.php?action=delete_session&_=${Date.now()}`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Krauker-Sync': syncId },
+          headers: { 'Content-Type': 'application/json' },
           cache: 'no-store',
-          redirect: 'error',
           body: JSON.stringify({
             sessionId,
             mode: activeMode,
+            syncId: cfg?.syncId || '',
           }),
         }
       );
@@ -323,6 +313,11 @@ export default function App() {
         return;
       }
 
+      // Neem de gecorrigeerde centrale voorraad meteen over. Daardoor
+      // hoeft de gebruiker niet te wachten op de volgende periodieke sync.
+      if (Array.isArray(data.products)) {
+        setProducts(data.products.map((product: Product, index: number) => normalizeProduct(product, index)));
+      }
       // Meteen lokaal verwijderen.
       setSessions(prev => prev.filter(s => s.id !== sessionId));
       setTransactions(prev => prev.filter(t => t.sessionId !== sessionId));
@@ -330,8 +325,8 @@ export default function App() {
 
       // Server onmiddellijk opnieuw controleren.
       const verify = await fetch(
-        `https://www.krauker.be/pos-data/api.php?action=get_delta&mode=${encodeURIComponent(activeMode)}&_=${Date.now()}`,
-        { cache: 'no-store', redirect: 'error', headers: { 'X-Krauker-Sync': syncId } }
+        `https://www.krauker.be/pos-data/api.php?action=get_delta&mode=${encodeURIComponent(activeMode)}&syncId=${encodeURIComponent(cfg?.syncId || '')}&_=${Date.now()}`,
+        { cache: 'no-store' }
       );
       const delta = await verify.json().catch(() => null);
 
@@ -359,6 +354,15 @@ export default function App() {
 
       // Definitief reconciliëren met centrale waarheid.
       setSessions(prev => reconcileSessionsFromServer(prev, serverSessions, Array.isArray(delta.deleted_session_ids) ? delta.deleted_session_ids : []));
+      if (Array.isArray(delta.products)) {
+        setProducts(delta.products.map((product: Product, index: number) => normalizeProduct(product, index)));
+      }
+      const correction = data.stock_restoration;
+      if (correction) {
+        const lines = (correction.restored || []).map((r: any) => `${r.name}: +${r.quantity} (stock ${r.stockAfter})`);
+        const skipped = (correction.skipped || []).map((r: any) => `${r.name}: ${r.quantity}`);
+        alert(`Shift verwijderd.\n\n${lines.length ? 'Voorraad teruggeboekt:\n' + lines.join('\n') : 'Geen voorraad teruggeboekt.'}${skipped.length ? '\n\nNiet teruggeboekt (product ontbreekt):\n' + skipped.join('\n') : ''}${correction.historical_lines ? '\n\nOude tickets: controleer de teruggeboekte aantallen.' : ''}`);
+      }
     } catch (e: any) {
       console.error('Delete shift error:', e);
       alert(
@@ -513,6 +517,10 @@ export default function App() {
       if (Array.isArray(delta.sessions)) {
         setSessions(prev => reconcileSessionsFromServer(prev, delta.sessions as SalesSession[], Array.isArray(delta.deleted_session_ids) ? delta.deleted_session_ids : []));
       }
+      if (Array.isArray(delta.deleted_session_ids)) {
+        const deleted = new Set(delta.deleted_session_ids);
+        setTransactions(prev => prev.filter(t => !deleted.has(t.sessionId)));
+      }
 
       if (remoteSession) {
         lastServerSessionIdRef.current = remoteSession.id;
@@ -613,7 +621,16 @@ export default function App() {
       sessionId: currentSession!.id,
       timestamp: now,
       dateStr: new Date(now).toLocaleDateString('nl-NL'),
-      items: totals.items,
+      // Leg het werkelijk lokaal afgetrokken aantal vast voor een latere
+      // terugboeking, ook als voorraadopvolging intussen veranderd is.
+      items: totals.items.map(item => {
+        const product = products.find(p => p.id === item.productId);
+        const stock = product && Number.isFinite(Number(product.stock)) ? Math.max(0, Number(product.stock)) : 0;
+        return {
+          ...item,
+          stockDeducted: product && productTracksStock(product) ? Math.min(stock, item.quantity) : 0,
+        };
+      }),
       vatRegime: salesRegime,
       depositTotal: totals.depositTotal,
       exemptTotal: totals.exemptTotal,
@@ -781,11 +798,11 @@ export default function App() {
           <p className="text-slate-500 text-[10px] uppercase tracking-[0.3em] font-black mt-2">Simultaan Beheer</p>
         </div>
         <div className="grid grid-cols-1 gap-4 w-full max-w-xs">
-          <button onClick={() => { apiService.setActiveMode('SHOP'); setCloudConfig(apiService.getCloudConfig()); setSyncStatus('IDLE'); setIsInitialLoading(true); setVatPolicy(apiService.getVatPolicy()); setActiveMode('SHOP'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-amber-500 group transition-all active:scale-95">
+          <button onClick={() => { apiService.setActiveMode('SHOP'); setVatPolicy(apiService.getVatPolicy()); setActiveMode('SHOP'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-amber-500 group transition-all active:scale-95">
             <h3 className="font-bold text-xl text-slate-900 group-hover:text-white transition-colors">Shop</h3>
             <Store size={28} className="text-amber-500 group-hover:text-white transition-colors" />
           </button>
-          <button onClick={() => { apiService.setActiveMode('TOUR'); setCloudConfig(apiService.getCloudConfig()); setSyncStatus('IDLE'); setIsInitialLoading(true); setVatPolicy(apiService.getVatPolicy()); setActiveMode('TOUR'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-indigo-500 group transition-all active:scale-95">
+          <button onClick={() => { apiService.setActiveMode('TOUR'); setVatPolicy(apiService.getVatPolicy()); setActiveMode('TOUR'); }} className="bg-white p-7 rounded-3xl flex items-center justify-between shadow-2xl hover:bg-indigo-500 group transition-all active:scale-95">
             <h3 className="font-bold text-xl text-slate-900 group-hover:text-white transition-colors">Event / Tour</h3>
             <MapPin size={28} className="text-indigo-500 group-hover:text-white transition-colors" />
           </button>
@@ -878,7 +895,7 @@ export default function App() {
             </div>
           </div>
 
-          <button onClick={() => { apiService.setActiveMode(null); setActiveMode(null); setIsAuthenticated(false); }} className="text-white/20 hover:text-white transition-colors">
+          <button onClick={() => { setActiveMode(null); setIsAuthenticated(false); }} className="text-white/20 hover:text-white transition-colors">
             <RefreshCcw size={14} />
           </button>
         </div>
@@ -1261,8 +1278,7 @@ export default function App() {
               <h3 className="font-bold text-lg text-slate-900">Cloud Sync</h3>
               <div className="space-y-3">
                 <input
-                  type="password"
-                  autoComplete="new-password"
+                  type="text"
                   value={cloudConfig.syncId || ''}
                   onChange={e => setCloudConfig({ ...cloudConfig, syncId: e.target.value })}
                   placeholder="Sync ID Key"
